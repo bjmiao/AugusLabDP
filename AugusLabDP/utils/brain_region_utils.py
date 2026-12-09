@@ -60,7 +60,6 @@ def _structure_by_id(structure_id: int) -> Dict[str, Any]:
         raise KeyError(f"Unknown Allen brain region id: {structure_id}")
     return structures[0]
 
-
 # meta_region_color_map: Dict[str, str] = {
 #     "Cerebrum": "#B0F0FF",
 #     "Cerebral cortex": "#B0FFB8",

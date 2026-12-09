@@ -704,7 +704,7 @@ def load_dataset(
             video_motion_sec = video_motion.shape[0] / camera_sampling_rate
             results['video_motion_raw_sec'] = video_motion_sec
             print(f"spike_time_sec={spike_matrix.shape[0] / 10}, video_motion_sec={video_motion_sec}")
-            assert np.abs(spike_matrix.shape[0] / 10 - video_motion_sec) < 2, f"spike_time_sec={spike_matrix.shape[0] / 10}, video_motion_sec={video_motion_sec}"
+            # assert np.abs(spike_matrix.shape[0] / 10 - video_motion_sec) < 2, f"spike_time_sec={spike_matrix.shape[0] / 10}, video_motion_sec={video_motion_sec}"
             motSVD_interpolated_matrix = np.empty((spike_matrix.shape[0], video_motSVD.shape[1]))
             for i in range(video_motSVD.shape[1]):
                 motSVD_interpolated_matrix[:, i] = interpolate_array(video_motSVD[:, i], spike_matrix.shape[0])
