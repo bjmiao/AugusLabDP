@@ -5,6 +5,7 @@ R-peak detection has one entry point, :func:`find_r_peaks`::
     r_peaks_s, threshold = find_r_peaks(ecg, fs)                        # original GMM (default)
     r_peaks_s, threshold = find_r_peaks(ecg, fs, method="gmm_fs")       # fs-aware GMM, sub-sample times
     r_peaks_s, _         = find_r_peaks(ecg, fs, method="wavelet")      # MODWT (sym4) energy detector
+    r_peaks_s, _         = find_r_peaks(ecg, fs, method="gated", baseline_s=(0, 300))   # voltage-gated (syncope)
     r_peaks_s, threshold = find_r_peaks(ecg, fs, method="gmm_fs", reject=True)   # accepted peaks only
     r_peaks_s, threshold, info = find_r_peaks(..., return_info=True)    # + all peaks, false peaks, RR table
 
@@ -20,6 +21,13 @@ Methods
                in the QRS band (mouse: 31-125 Hz), square, peak-pick against a threshold
                relative to the local QRS energy, move each peak to the R extremum on the
                ECG.  Polarity of the R wave is detected automatically.
+
+``"gated"``    Absolute-voltage-gated detector for recordings where the QRS fades or muscle bursts
+               appear (syncope).  Candidates are accepted only if their peak-to-peak swing is within a
+               band around a *dynamic reference amplitude* anchored to the session's baseline, their
+               waveform matches the baseline QRS template and their SNR over the local noise is high.
+               Ripples and EMG bursts are not accepted even when the true QRS is small.  See
+               :func:`find_r_peaks_gated`.  Does its own pre-filtering; ``reject`` is not needed.
 
 Rejection (``reject=True``): the "cut-in-middle" rule.  A run of 2-3 short intervals whose
 sum is one normal cycle, whose outer beats look alike and whose inner peak(s) clearly are
@@ -46,14 +54,14 @@ __all__ = [
     # preprocessing
     'downsample_signal', 'bandstop_filter', 'highpass_filter', 'preprocess_ecg',
     # detectors
-    'find_r_peaks_gmm', 'find_r_peaks_wavelet', 'WaveletResult', 'modwt_mra', 'levels_for_band',
+    'find_r_peaks_gmm', 'find_r_peaks_wavelet', 'WaveletResult', 'find_r_peaks_gated', 'GatedResult', 'modwt_mra', 'levels_for_band',
     # rejection
     'peak_distinctness', 'qrs_windows', 'find_cut_cycles', 'signal_dropout', 'rr_table_cut', 'reject_cut_peaks',
     # evaluation
     'match_peaks', 'detection_scores',
 ]
 
-R_PEAK_METHODS = ("gmm", "gmm_fs", "wavelet")
+R_PEAK_METHODS = ("gmm", "gmm_fs", "wavelet", "gated")
 
 
 # =============================================================================== original API
@@ -94,6 +102,13 @@ def find_r_peaks(ecg: np.ndarray, sampling_rate: float, max_bpm: Optional[float]
         res = find_r_peaks_wavelet(ecg, sampling_rate, **method_kwargs)
         r, threshold, polarity = res.r_peaks_s, float("nan"), res.polarity
         info["wavelet"] = res
+    elif method == "gated":
+        if max_bpm is not None:
+            method_kwargs.setdefault("refractory_s", 60.0 / max_bpm)
+        res = find_r_peaks_gated(ecg, sampling_rate, **method_kwargs)
+        r, threshold, polarity = res.r_peaks_s, float("nan"), res.polarity
+        info["gated"] = res
+        reject = False  # the gates already remove ripples and bursts
     else:
         raise ValueError(f"method must be one of {R_PEAK_METHODS}, got {method!r}")
     info["r_peaks_all"] = r
@@ -492,6 +507,169 @@ def find_r_peaks_wavelet(
     return WaveletResult(r_peaks_s=r_t, r_idx=r_idx, energy_idx=pk, energy=e[pk], rel_energy=rel,
                          polarity=int(polarity), levels=levels, band_hz=tuple(band_hz), fs=fs,
                          y=y if keep_signal else None)
+
+
+# =============================================================================== gated (voltage gate + dynamic reference)
+GATED_REFRACTORY_S = 0.055   # 1090 bpm
+GATED_NOISE_K = 4.0          # candidates must exceed this x robust noise sigma
+GATED_PTP_MS = 12.0          # half-width of the peak-to-peak (QRS swing) window
+GATED_REF_WIN_S = 15.0       # window of the dynamic reference amplitude (+-)
+GATED_CLIP = (0.6, 1.5)      # dynamic reference limited to this band x the baseline amplitude A0
+GATED_GATE = 0.45            # accept swing >= GATE x reference ...
+GATED_MAX_REL = 2.5          # ... and <= MAX_REL x reference (larger = movement artefact)
+GATED_CORR_MIN = 0.5         # correlation with the baseline QRS template
+GATED_SURE_CORR = 0.75       # beats used to build the reference
+GATED_SNR_MIN = 12.0         # swing over local robust noise (EMG bursts / movement score < 8) ...
+GATED_NOISE_HALF_S = 0.2     # ... within +-this window
+GATED_TEMPLATE_MS = 20.0
+GATED_MAINS_HZ = 60.0
+
+
+@dataclass
+class GatedResult:
+    r_peaks_s: np.ndarray
+    amplitude: np.ndarray          # swing of each accepted beat
+    corr: np.ndarray               # template correlation of each accepted beat
+    snr: np.ndarray                # local SNR of each accepted beat
+    ref_amplitude: float           # A0, baseline reference amplitude
+    snr_min: float
+    polarity: int
+    fs: float
+    candidates_s: np.ndarray = field(default=None, repr=False)   # all candidates (before gating)
+    candidate_amplitude: np.ndarray = field(default=None, repr=False)
+    candidate_corr: np.ndarray = field(default=None, repr=False)
+    template: np.ndarray = field(default=None, repr=False)
+
+
+def _gated_prefilter(ecg: np.ndarray, fs: float, target_fs: float = 1000.0):
+    x, fs_d = downsample_signal(np.asarray(ecg, float).ravel(), fs, target_fs)
+    x = highpass_filter(x, fs_d, HIGHPASS_CUTOFF_HZ, order=4)
+    for f0 in np.arange(GATED_MAINS_HZ, min(481.0, 0.45 * fs_d), GATED_MAINS_HZ):
+        b, a = signal.iirnotch(f0, f0 / 2.0, fs_d)
+        x = signal.filtfilt(b, a, x)
+    return x, fs_d
+
+
+def _gated_rolling_median(t, v, mask, at, win):
+    tt, vv = t[mask], v[mask]
+    out = np.full(at.size, np.nan)
+    lo, hi = np.searchsorted(tt, at - win), np.searchsorted(tt, at + win)
+    for i in range(at.size):
+        if hi[i] - lo[i] >= 5:
+            out[i] = np.median(vv[lo[i]:hi[i]])
+    return out
+
+
+def _gated_snr(x, fs, cand, ptp):
+    h = int(GATED_NOISE_HALF_S * fs)
+    out = np.zeros(cand.size)
+    for i in np.flatnonzero(ptp > 0):
+        seg = x[max(cand[i] - h, 0):cand[i] + h]
+        out[i] = ptp[i] / (1.4826 * np.median(np.abs(seg - np.median(seg))) + 1e-9)
+    return out
+
+
+def find_r_peaks_gated(
+    ecg: np.ndarray, sampling_rate: float,
+    baseline_s: Tuple[float, float] = (0.0, 300.0),
+    refractory_s: float = GATED_REFRACTORY_S,
+    gate: float = GATED_GATE, max_rel: float = GATED_MAX_REL,
+    corr_min: float = GATED_CORR_MIN, snr_min: float = GATED_SNR_MIN,
+    ref_win_s: float = GATED_REF_WIN_S, clip: Tuple[float, float] = GATED_CLIP,
+    prefilter: bool = True, keep_candidates: bool = False,
+) -> GatedResult:
+    """R-peak detection with an absolute voltage gate, a dynamic amplitude reference and a shape check.
+
+    Why: detectors that threshold against the *local* QRS energy follow the signal down when the real
+    QRS fades (bradycardia, syncope), and then accept ripples and muscle bursts as R peaks.  Here the
+    reference is anchored to the session baseline.
+
+    Steps
+    -----
+    1. (``prefilter``) downsample to ~1 kHz, 20 Hz high-pass, notch of the 60 Hz harmonics.
+    2. Candidates: local maxima of the dominant-polarity trace above ``GATED_NOISE_K`` x noise sigma,
+       at least ``refractory_s`` apart.  Candidate amplitude = peak-to-peak within +-12 ms.
+    3. ``A0`` = median amplitude of the most populated amplitude mode among candidates in ``baseline_s``
+       (beats outnumber artefacts); QRS template = median shape of those beats.
+    4. Dynamic reference ``A(t)`` = rolling median (+-``ref_win_s``) of already accepted beats, clipped to
+       ``clip`` x ``A0``.
+    5. Accept when ``gate`` x A(t) <= amplitude <= ``max_rel`` x A(t), template correlation >= ``corr_min``
+       and local SNR >= min(``snr_min``, half the baseline beat SNR).  Of two accepted beats closer than
+       ``refractory_s`` the larger is kept.  R times are refined to sub-sample (parabolic).
+
+    baseline_s : (start, stop) seconds of the recording used for the reference; should be a stretch with
+        visible beats (e.g. before the first stimulation).  Clipped to the recording.
+    Returns :class:`GatedResult`; ``r_peaks_s`` are on the clock of the input ECG (seconds from sample 0).
+    """
+    if prefilter:
+        x, fs = _gated_prefilter(ecg, sampling_rate)
+    else:
+        x, fs = np.asarray(ecg, float).ravel(), float(sampling_rate)
+    x, nan_mask = _fill_nan(x)
+    sigma = 1.4826 * np.median(np.abs(x - np.median(x)))
+    up = np.percentile(x, 99.9) - np.median(x)
+    dn = np.median(x) - np.percentile(x, 0.1)
+    pol = 1 if up >= dn else -1
+    y = pol * x
+    dist = max(int(refractory_s * fs), 1)
+    cand, _ = signal.find_peaks(y, height=GATED_NOISE_K * sigma, distance=dist)
+    from scipy.ndimage import maximum_filter1d, minimum_filter1d
+    w = max(int(GATED_PTP_MS * 1e-3 * fs), 1)
+    ptp = (maximum_filter1d(x, 2 * w + 1) - minimum_filter1d(x, 2 * w + 1))[cand]
+    t = cand / fs
+    b0, b1 = baseline_s
+    base = (t >= b0) & (t < min(b1, x.size / fs))
+    if base.sum() < 100:  # baseline too short or empty: use the whole record
+        base = np.ones(t.size, bool)
+    hist, edges = np.histogram(np.log10(ptp[base] + 1e-12), bins=60)
+    sm = np.convolve(hist, np.ones(3), "same")
+    k = int(np.argmax(sm))
+    mode = 10 ** ((edges[k] + edges[k + 1]) / 2)
+    big = base & (ptp >= mode / 1.5) & (ptp <= mode * 1.5)
+    a0 = float(np.median(ptp[big]))
+
+    h = max(int(GATED_TEMPLATE_MS * 1e-3 * fs), 1)
+    ok = (cand > h) & (cand < x.size - h)
+    seg = np.array([y[c - h:c + h + 1] for c in cand[ok]])
+    seg = seg - seg.mean(axis=1, keepdims=True)
+    nrm = np.linalg.norm(seg, axis=1) + 1e-12
+    tmpl = np.median(seg[big[ok]] / nrm[big[ok], None], axis=0)
+    tmpl -= tmpl.mean()
+    corr = np.zeros(cand.size)
+    corr[ok] = seg @ tmpl / (nrm * np.linalg.norm(tmpl) + 1e-12)
+
+    sure = (ptp >= 0.7 * a0) & (ptp <= 1.5 * a0) & (corr >= GATED_SURE_CORR)
+    snr = _gated_snr(x, fs, cand, ptp)
+    snr_gate = min(snr_min, 0.5 * float(np.median(snr[sure]))) if sure.any() else snr_min
+
+    def reference(mask):
+        r = _gated_rolling_median(t, ptp, mask, t, ref_win_s)
+        return np.clip(np.where(np.isfinite(r), r, a0), clip[0] * a0, clip[1] * a0)
+
+    def accept(ref):
+        return (ptp >= gate * ref) & (ptp <= max_rel * ref) & (corr >= corr_min) & (snr >= snr_gate)
+
+    acc = accept(reference(sure))
+    for _ in range(2):
+        acc = accept(reference(acc))
+    idx = np.flatnonzero(acc)
+    keep = np.ones(idx.size, bool)
+    for i in range(1, idx.size):
+        j = i - 1
+        while j >= 0 and not keep[j]:
+            j -= 1
+        if j >= 0 and cand[idx[i]] - cand[idx[j]] < dist:
+            if ptp[idx[i]] > ptp[idx[j]]:
+                keep[j] = False
+            else:
+                keep[i] = False
+    idx = idx[keep]
+    r_t = _parabolic(y, cand[idx]) / fs
+    res = GatedResult(r_peaks_s=r_t, amplitude=ptp[idx], corr=corr[idx], snr=snr[idx], ref_amplitude=a0,
+                      snr_min=float(snr_gate), polarity=int(pol), fs=fs)
+    if keep_candidates:
+        res.candidates_s, res.candidate_amplitude, res.candidate_corr, res.template = t, ptp, corr, tmpl
+    return res
 
 
 # =============================================================================== rejection (cut-in-middle)

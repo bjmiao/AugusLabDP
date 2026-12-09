@@ -142,6 +142,30 @@ from AugusLabDP.utils.brain_region_utils import get_meta_region_coarse
 from AugusLabDP.utils.eeg_utils import multitaper_spectrogram
 ```
 
+#### Syncope sessions: video time alignment and R peaks
+
+`load_dataset` puts the face video (`video_motion`, `video_motSVD`) on the spike bins with the **settled alignment** for syncope sessions (laser-flash anchors plus a few cross-correlation shifts; data in `AugusLabDP/utils/alignment_data/`). The old linear stretch was up to 12 s off. No change to the call or the shapes:
+
+```python
+res = load_dataset(folder, session, "syncope", probe_mapping=pm)                      # settled alignment ('auto')
+res = load_dataset(folder, session, "syncope", probe_mapping=pm, video_alignment="stretch")   # the old behaviour
+res["video_alignment_method"], res["video_alignment_quality"]   # 'settled', 'anchored' | 'partly anchored' | 'unverified'
+res["pupil_time_s"]                                              # camera time of every row of res["pupil"]
+
+from AugusLabDP.utils.video_alignment import load_syncope_alignment
+al = load_syncope_alignment(session)       # frame_times(), resample(raw_array, 0.1), time_to_frame(t); None for other datasets
+```
+
+R peaks that stay correct when the QRS fades (syncope) come from the voltage-gated detector:
+
+```python
+res = load_dataset(..., need_modules=["ttl", "ecg", "r_peaks"])    # res["r_peaks"]: camera-time seconds
+from AugusLabDP.utils.ecg_utils import find_r_peaks
+r, _ = find_r_peaks(ecg, fs, method="gated", baseline_s=(0, 300))   # baseline = a stretch with visible beats
+```
+
+`find_r_peaks` still defaults to `method="gmm"`; `"gated"` is opt-in.
+
 The GUI code remains importable as the top-level `app` package (for example, `from app.main_window import MainWindow`) so existing in-repo imports continue to work after installation.
 
 ## Project Structure

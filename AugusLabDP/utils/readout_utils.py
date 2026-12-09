@@ -436,7 +436,8 @@ def load_dataset(
     session_type: str,
     probe: Union[str, List[str]] = 'all',
     probe_mapping: Dict[str, int] = None,
-    need_modules: List[str] = None
+    need_modules: List[str] = None,
+    video_alignment: str = 'auto',
 ) -> Dict[str, Any]:
     """
     Load neural dataset from session folder.
@@ -460,8 +461,16 @@ def load_dataset(
         Dictionary mapping probe names to probe indices for region assignment.
         If None, defaults to empty dict.
     need_modules : List[str], optional
-        List of modules to load. Options: 'spike', 'cluster_region', 'video', 'ttl', 'eeg', 'ecg', 'pupil'
-        If None, defaults to all modules except 'lfp' (this is very large and not needed for most analyses).
+        List of modules to load. Options: 'spike', 'cluster_region', 'video', 'ttl', 'eeg', 'ecg', 'pupil',
+        'r_peaks' (needs 'ecg'; voltage-gated R-peak detection, see below).
+        If None, defaults to all modules except 'lfp' (this is very large and not needed for most analyses) and
+        'r_peaks' (about 20 s per session).
+    video_alignment : str, default 'auto'
+        How the face video (``video_motion``, ``video_motSVD``) is put on the 100 ms spike bins.
+        'auto': syncope sessions use the settled alignment (laser-flash anchors plus cross-correlation shifts,
+        ``AugusLabDP.utils.video_alignment``); other sessions, and syncope sessions without an entry, use the
+        linear stretch. 'settled': like 'auto' but raise if there is no alignment. 'stretch': always the old
+        linear stretch (video length stretched to the spike matrix; up to 12 s off in syncope sessions).
     
     Returns
     -------
@@ -477,6 +486,10 @@ def load_dataset(
         - 'lfp': np.ndarray, LFP signal
         - 'experimental_label_tag': Dict[str, Tuple[float, float]], experimental periods
         - 'cluster_region': np.ndarray, brain region for each cluster
+        - 'video_alignment_method': 'settled' | 'stretch' (how the video was timed); 'video_alignment_quality':
+          'anchored' | 'partly anchored' | 'unverified' (settled only); 'video_alignment': the ``Alignment`` object
+        - 'pupil_time_s': camera time of every row of 'pupil' (settled alignment; pupil shares the face frame numbers)
+        - 'r_peaks': np.ndarray, R-peak times in camera time (s) (module 'r_peaks'); 'r_peaks_info': GatedResult
         - 'has_*': bool flags indicating which modules were successfully loaded
         - 'session_start_time': float, session start time in seconds
         - 'session_stop_time': float, session stop time in seconds
@@ -696,21 +709,41 @@ def load_dataset(
             camera_sampling_rate = 30 # Hard coded for 30Hz
             video_motion = np.load(os.path.join(session_folder, "face_motion.npy"))
             video_motSVD = np.load(os.path.join(session_folder, "face_motSVD.npy"))
-            video_motion, video_motSVD = auguslab_manual_correct_ttl_video(
-                    video_motion, video_motSVD, camera_sampling_rate, session_name, session_type
-            )
+            alignment = None
+            if video_alignment not in ('auto', 'settled', 'stretch'):
+                raise ValueError(f"video_alignment must be 'auto', 'settled' or 'stretch', got {video_alignment!r}")
+            if video_alignment != 'stretch':
+                from AugusLabDP.utils.video_alignment import load_syncope_alignment
+                alignment = load_syncope_alignment(session_name)
+                if alignment is None and video_alignment == 'settled':
+                    raise ValueError(f"No settled video alignment for session {session_name}")
             results['has_video'] = True
-            spike_matrix = results['spike_matrix']            
-            video_motion_sec = video_motion.shape[0] / camera_sampling_rate
-            results['video_motion_raw_sec'] = video_motion_sec
-            print(f"spike_time_sec={spike_matrix.shape[0] / 10}, video_motion_sec={video_motion_sec}")
-            # assert np.abs(spike_matrix.shape[0] / 10 - video_motion_sec) < 2, f"spike_time_sec={spike_matrix.shape[0] / 10}, video_motion_sec={video_motion_sec}"
-            motSVD_interpolated_matrix = np.empty((spike_matrix.shape[0], video_motSVD.shape[1]))
-            for i in range(video_motSVD.shape[1]):
-                motSVD_interpolated_matrix[:, i] = interpolate_array(video_motSVD[:, i], spike_matrix.shape[0])
-            video_motion_interpolated = interpolate_array(video_motion, spike_matrix.shape[0])
-            results['video_motSVD'] = motSVD_interpolated_matrix
-            results['video_motion'] = video_motion_interpolated
+            if 'spike_matrix' in results and results['spike_matrix'].ndim == 2:
+                n_bins = results['spike_matrix'].shape[0]
+            else:
+                n_bins = int(results.get('session_duration', 0) / results.get('spike_timebin', 0.1))
+            if alignment is not None and alignment.n_frames > 0:
+                # raw arrays: the alignment is defined on the frames as saved (not the loader-trimmed ones)
+                results['video_motion_raw_sec'] = video_motion.shape[0] / camera_sampling_rate
+                results['video_motSVD'] = alignment.resample(video_motSVD, results.get('spike_timebin', 0.1), n_bins)
+                results['video_motion'] = alignment.resample(video_motion.ravel(), results.get('spike_timebin', 0.1), n_bins)
+                results['video_alignment'] = alignment
+                results['video_alignment_method'] = 'settled'
+                results['video_alignment_quality'] = alignment.quality
+            else:
+                video_motion, video_motSVD = auguslab_manual_correct_ttl_video(
+                        video_motion, video_motSVD, camera_sampling_rate, session_name, session_type
+                )
+                video_motion_sec = video_motion.shape[0] / camera_sampling_rate
+                results['video_motion_raw_sec'] = video_motion_sec
+                print(f"spike_time_sec={n_bins / 10}, video_motion_sec={video_motion_sec}")
+                motSVD_interpolated_matrix = np.empty((n_bins, video_motSVD.shape[1]))
+                for i in range(video_motSVD.shape[1]):
+                    motSVD_interpolated_matrix[:, i] = interpolate_array(video_motSVD[:, i], n_bins)
+                video_motion_interpolated = interpolate_array(video_motion, n_bins)
+                results['video_motSVD'] = motSVD_interpolated_matrix
+                results['video_motion'] = video_motion_interpolated
+                results['video_alignment_method'] = 'stretch'
         except FileNotFoundError as e:
             results['has_video'] = False
     else:
@@ -743,11 +776,35 @@ def load_dataset(
             results['has_nidq_ecg'] = False
     else:
         results['has_nidq_ecg'] = False
+    if 'r_peaks' in need_modules:
+        try:
+            from AugusLabDP.utils.ecg_utils import find_r_peaks
+            fs_ecg = float(json.load(open(os.path.join(session_folder, "nidq_meta.json")))['niSampRate'])
+            # baseline = before the first experimental tag (laser / drug), else the first 5 min
+            tags = results.get('experimental_label_tag', {})
+            first = min([float(v[0]) for v in tags.values()] + [np.inf])
+            base_end = max(first - 10.0, 120.0) if np.isfinite(first) else 300.0
+            r_peaks, _, info = find_r_peaks(results['ecg'], fs_ecg, method='gated', baseline_s=(0.0, base_end),
+                                            return_info=True)
+            results['r_peaks'] = r_peaks
+            results['r_peaks_info'] = info['gated']
+            results['has_r_peaks'] = True
+        except Exception as e:  # ECG missing or unusable
+            print(f"r_peaks: {e}")
+            results['has_r_peaks'] = False
+    else:
+        results['has_r_peaks'] = False
     if 'pupil' in need_modules:
         try:
             pupil_data = pd.read_csv(os.path.join(session_folder, 'pupil.csv'), index_col = 0, header = [0, 1, 2])
             results['pupil'] = pupil_data
             results['has_pupil'] = True
+            if video_alignment != 'stretch':
+                from AugusLabDP.utils.video_alignment import load_syncope_alignment
+                _al = load_syncope_alignment(session_name)
+                if _al is not None and _al.n_frames > 0:
+                    # camera time of every pupil row (assumes the face video's frame numbering)
+                    results['pupil_time_s'] = _al.frame_times(len(pupil_data))
         except FileNotFoundError as e:
             results['has_pupil'] = False
     else:

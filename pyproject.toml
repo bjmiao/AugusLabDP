@@ -61,7 +61,7 @@ packages = ["app", "app.readutil", "AugusLabDP", "AugusLabDP.utils"]
 "AugusLabDP" = "AugusLabDP"
 
 [tool.setuptools.package-data]
-"AugusLabDP.utils" = ["region_info.csv", "structure_graph_allen_ccf.json"]
+"AugusLabDP.utils" = ["region_info.csv", "structure_graph_allen_ccf.json", "alignment_data/*.json"]
 
 [tool.black]
 line-length = 100
